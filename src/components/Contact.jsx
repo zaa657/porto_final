@@ -13,8 +13,9 @@ import { SkeletonImage } from './SkeletonImage';
 import { PROFILE } from '../data/portfolioData';
 import { useSound } from '../context/SoundContext';
 
-const COMMENTS_STORAGE_KEY = 'ejaathala-portfolio-comments';
-const NTFY_DB_TOPIC = 'thalaa-porto-comments-db-v1';
+const LEGACY_COMMENTS_STORAGE_KEY = 'ejaathala-portfolio-comments';
+const LIVE_SSE_TOPIC = 'thalaa-porto-comments-live-v2';
+const FALLBACK_COMMENTS_API = 'https://www.thalaa.my.id/api/comments';
 const COOLDOWN_SECONDS = 30;
 
 function mergeCommentLists(...lists) {
@@ -22,14 +23,7 @@ function mergeCommentLists(...lists) {
   for (const list of lists) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
-      if (
-        item &&
-        item.id &&
-        item.id !== 'seed-1' &&
-        item.id !== 'seed-2' &&
-        item.name &&
-        item.message
-      ) {
+      if (item && item.id && item.name && item.message) {
         const existing = map.get(item.id);
         if (!existing || (!existing.photo && item.photo)) {
           map.set(item.id, item);
@@ -42,15 +36,14 @@ function mergeCommentLists(...lists) {
     .slice(0, 100);
 }
 
-function loadSavedComments() {
-  try {
-    const raw = localStorage.getItem(COMMENTS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return mergeCommentLists(parsed);
-  } catch {
-    return [];
+async function requestCommentsApi(init = {}) {
+  const opts = { ...init, cache: 'no-store' };
+  const res = await fetch('/api/comments', opts);
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return res;
   }
+  return fetch(FALLBACK_COMMENTS_API, opts);
 }
 
 function formatRelativeTime(iso) {
@@ -114,7 +107,8 @@ export function Contact() {
   const [msgSuccess, setMsgSuccess] = useState(false);
   const [msgError, setMsgError] = useState('');
 
-  const [comments, setComments] = useState(() => loadSavedComments());
+  const [comments, setComments] = useState([]);
+  const [loadingComments, setLoadingComments] = useState(true);
   const [commentForm, setCommentForm] = useState({
     name: '',
     message: '',
@@ -128,77 +122,37 @@ export function Contact() {
   useEffect(() => {
     let active = true;
 
+    try {
+      localStorage.removeItem(LEGACY_COMMENTS_STORAGE_KEY);
+    } catch {}
+
     async function syncGlobalComments() {
-      const remoteItems = [];
-
       try {
-        const apiRes = await fetch('/api/comments', { headers: { Accept: 'application/json' } });
-        if (apiRes.ok) {
-          const data = await apiRes.json();
-          if (Array.isArray(data?.comments)) {
-            remoteItems.push(...data.comments);
-          }
+        const apiRes = await requestCommentsApi({ headers: { Accept: 'application/json' } });
+        if (!apiRes.ok) throw new Error('Failed to load comments');
+        const data = await apiRes.json();
+        if (active && Array.isArray(data?.comments)) {
+          setComments(mergeCommentLists(data.comments));
         }
-      } catch {}
-
-      try {
-        const ntfyRes = await fetch(`https://ntfy.sh/${NTFY_DB_TOPIC}/json?poll=1&since=all`);
-        if (ntfyRes.ok) {
-          const text = await ntfyRes.text();
-          const lines = text.split('\n').filter(Boolean);
-          for (const line of lines) {
-            try {
-              const evt = JSON.parse(line);
-              if (evt.event === 'message' && evt.message) {
-                const parsed = JSON.parse(evt.message);
-                if (parsed && parsed.id && parsed.name && parsed.message) {
-                  remoteItems.push(parsed);
-                }
-              }
-            } catch {}
-          }
-        }
-      } catch {}
-
-      if (!active) return;
-
-      // Jika di localStorage perangkat ini ada komentar lama yang belum ada di server, otomatis unggah ke server
-      const localItems = loadSavedComments();
-      const remoteIds = new Set(remoteItems.map((item) => item.id));
-      for (const localItem of localItems) {
-        if (localItem?.id && !remoteIds.has(localItem.id)) {
-          fetch('/api/comments', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(localItem),
-          }).catch(() => {});
-
-          const payload = JSON.stringify(localItem);
-          const streamItem =
-            payload.length <= 3800 ? payload : JSON.stringify({ ...localItem, photo: '' });
-          fetch(`https://ntfy.sh/${NTFY_DB_TOPIC}`, {
-            method: 'POST',
-            body: streamItem,
-          }).catch(() => {});
-        }
+      } catch {
+        // Pertahankan state komentar saat ini jika jaringan sempat terputus
+      } finally {
+        if (active) setLoadingComments(false);
       }
-
-      if (remoteItems.length === 0 && localItems.length === 0) return;
-
-      setComments((prev) => {
-        const merged = mergeCommentLists(remoteItems, prev);
-        try {
-          localStorage.setItem(COMMENTS_STORAGE_KEY, JSON.stringify(merged));
-        } catch {}
-        return merged;
-      });
     }
 
     syncGlobalComments();
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncGlobalComments();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     let es = null;
     try {
-      es = new EventSource(`https://ntfy.sh/${NTFY_DB_TOPIC}/sse`);
+      es = new EventSource(`https://ntfy.sh/${LIVE_SSE_TOPIC}/sse`);
       es.onmessage = (e) => {
         try {
           const evt = JSON.parse(e.data);
@@ -207,22 +161,24 @@ export function Contact() {
             if (incoming && incoming.id && incoming.name && incoming.message) {
               setComments((prev) => {
                 const alreadyExists = prev.some((c) => c.id === incoming.id);
-                const merged = mergeCommentLists([incoming], prev);
-                try {
-                  localStorage.setItem(COMMENTS_STORAGE_KEY, JSON.stringify(merged));
-                } catch {}
-                if (!alreadyExists && typeof window !== 'undefined' && 'Notification' in window) {
-                  if (Notification.permission === 'granted') {
-                    try {
-                      new Notification(`Komentar Baru dari ${incoming.name}`, {
-                        body: incoming.message,
-                        icon: '/favicon.svg',
-                      });
-                    } catch {}
-                  }
+                if (
+                  !alreadyExists &&
+                  typeof window !== 'undefined' &&
+                  'Notification' in window &&
+                  Notification.permission === 'granted'
+                ) {
+                  try {
+                    new Notification(`Komentar Baru dari ${incoming.name}`, {
+                      body: incoming.message,
+                      icon: '/favicon.svg',
+                    });
+                  } catch {}
                 }
-                return merged;
+                return mergeCommentLists([incoming], prev);
               });
+              if (!incoming.photo) {
+                syncGlobalComments();
+              }
             }
           }
         } catch {}
@@ -231,6 +187,7 @@ export function Contact() {
 
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (es) es.close();
     };
   }, []);
@@ -311,40 +268,33 @@ export function Contact() {
     if (!name || !message) return;
 
     setPostingComment(true);
-    notifyCommentToPhone(name, message);
 
-    const newComment = {
-      id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name,
-      message,
-      photo: commentForm.photo || '',
-      createdAt: new Date().toISOString(),
-    };
-
-    const updated = mergeCommentLists([newComment], comments);
-    setComments(updated);
     try {
-      localStorage.setItem(COMMENTS_STORAGE_KEY, JSON.stringify(updated));
-    } catch {}
+      const res = await requestCommentsApi({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          name,
+          message,
+          photo: commentForm.photo || '',
+        }),
+      });
 
-    // Simpan ke stream global ntfy agar langsung muncul real-time di semua perangkat
-    const ntfyPayload = JSON.stringify(newComment);
-    const streamItem =
-      ntfyPayload.length <= 3800 ? ntfyPayload : JSON.stringify({ ...newComment, photo: '' });
-    fetch(`https://ntfy.sh/${NTFY_DB_TOPIC}`, {
-      method: 'POST',
-      body: streamItem,
-    }).catch(() => {});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Gagal mempublikasikan komentar. Silakan coba lagi.');
+      }
 
-    // Simpan ke penyimpanan permanen via Vercel API
-    fetch('/api/comments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newComment),
-    }).catch(() => {});
+      if (Array.isArray(data?.comments)) {
+        setComments(mergeCommentLists(data.comments));
+      } else if (data?.comment) {
+        setComments((prev) => mergeCommentLists([data.comment], prev));
+      }
 
-    setTimeout(() => {
-      setPostingComment(false);
+      notifyCommentToPhone(name, message);
       setCooldown(COOLDOWN_SECONDS);
       setCommentForm({ name: '', message: '', photo: '', photoName: '' });
       playSfx('success');
@@ -356,7 +306,15 @@ export function Contact() {
           colors: ['#290044', '#4a007a', '#6b00b3'],
         });
       } catch {}
-    }, 300);
+    } catch (err) {
+      setCommentError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Gagal mempublikasikan komentar. Periksa koneksi internet Anda.'
+      );
+    } finally {
+      setPostingComment(false);
+    }
   };
 
   const handleContactSubmit = async (e) => {
@@ -651,7 +609,9 @@ export function Contact() {
             </form>
 
             <div className="contact-comments-list" aria-live="polite">
-              {comments.length ? (
+              {loadingComments && !comments.length ? (
+                <p className="contact-comments-empty">Memuat komentar...</p>
+              ) : comments.length ? (
                 comments.map((item) => (
                   <article key={item.id} className="contact-comment-item">
                     {item.photo ? (
